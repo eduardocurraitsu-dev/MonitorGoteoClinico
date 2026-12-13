@@ -13,6 +13,12 @@ jobs:
       - name: Descargar código del repositorio
         uses: actions/checkout@v4
 
+      - name: Verificar estructura y asegurar gradle.properties
+        run: |
+          ls -la
+          printf "org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\n" > gradle.properties
+          cat gradle.properties
+
       - name: Configurar Java 17
         uses: actions/setup-java@v4
         with:
@@ -25,7 +31,7 @@ jobs:
           gradle-version: '8.7'
 
       - name: Compilar APK Debug
-        run: gradle assembleDebug -Pandroid.useAndroidX=true
+        run: gradle assembleDebug --no-daemon -Pandroid.useAndroidX=true
 
       - name: Subir APK generado
         uses: actions/upload-artifact@v4
