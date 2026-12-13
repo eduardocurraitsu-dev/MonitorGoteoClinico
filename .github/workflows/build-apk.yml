@@ -25,7 +25,7 @@ jobs:
           gradle-version: '8.7'
 
       - name: Compilar APK Debug
-        run: gradle assembleDebug
+        run: gradle assembleDebug -Pandroid.useAndroidX=true
 
       - name: Subir APK generado
         uses: actions/upload-artifact@v4
