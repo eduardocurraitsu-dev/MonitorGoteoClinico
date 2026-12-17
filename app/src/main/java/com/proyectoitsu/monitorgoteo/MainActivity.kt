@@ -2,12 +2,16 @@ package com.proyectoitsu.monitorgoteo
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -37,6 +41,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
@@ -44,20 +50,84 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.Locale
 import java.util.UUID
 
-// UUID estándar SPP (Serial Port Profile) para módulos HC-05 / HC-06
 private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+private const val CANAL_ALERTA_ID = "alerta_sin_flujo_iv"
+
+private fun crearCanalAlerta(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val uriSonido = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        val canal = NotificationChannel(
+            CANAL_ALERTA_ID,
+            "Alertas de Flujo Intravenoso",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Notifica con sonido cuando se detecta ausencia de flujo IV"
+            setSound(uriSonido, audioAttributes)
+            enableVibration(true)
+        }
+
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(canal)
+    }
+}
+
+private fun dispararNotificacionYSonido(context: Context, mensaje: String, cama: String, paciente: String) {
+    try {
+        val uriSonido = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val ringtone = RingtoneManager.getRingtone(context.applicationContext, uriSonido)
+        ringtone?.play()
+    } catch (_: Exception) { }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+        != PackageManager.PERMISSION_GRANTED
+    ) {
+        return
+    }
+
+    val notificacion = NotificationCompat.Builder(context, CANAL_ALERTA_ID)
+        .setSmallIcon(android.R.drawable.ic_dialog_alert)
+        .setContentTitle("Alerta: Sin flujo en $cama")
+        .setContentText("$paciente — $mensaje")
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .build()
+
+    NotificationManagerCompat.from(context).notify(2026, notificacion)
+}
+
+private fun extraerBitsLdr(linea: String): Int? {
+    val etiquetaMatch = Regex("(?:A0|LDR)\\s*[:=]?\\s*(\\d+)", RegexOption.IGNORE_CASE).find(linea)
+    if (etiquetaMatch != null) {
+        return etiquetaMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 1023)
+    }
+    if (linea.trim().matches(Regex("\\d+"))) {
+        return linea.trim().toIntOrNull()?.coerceIn(0, 1023)
+    }
+    return null
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        crearCanalAlerta(this)
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
-                    primary = Color(0xFF0F4C81),       // Azul clínico profundo
-                    secondary = Color(0xFF00897B),     // Verde azulado médico
-                    background = Color(0xFFF3F6FA),    // Fondo gris-azulado suave
+                    primary = Color(0xFF0F4C81),
+                    secondary = Color(0xFF00897B),
+                    background = Color(0xFFF3F6FA),
                     surface = Color.White
                 )
             ) {
@@ -79,38 +149,48 @@ fun MonitorGoteoScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    // Adaptador Bluetooth del teléfono
     val bluetoothManager = remember {
         context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     }
     val bluetoothAdapter: BluetoothAdapter? = bluetoothManager.adapter
 
-    // Estados de conexión Bluetooth
     var socketActivo by remember { mutableStateOf<BluetoothSocket?>(null) }
     var conectado by remember { mutableStateOf(false) }
     var nombreDispositivo by remember { mutableStateOf("Sin vincular") }
     var mostrarDialogoBT by remember { mutableStateOf(false) }
     var dispositivosEmparejados by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
 
-    // Estados clínicos del paciente (datos de ejemplo editables)
     var paciente by remember { mutableStateOf("Carlos Méndez (Prueba)") }
     var cama by remember { mutableStateOf("Cama 04") }
     var unidad by remember { mutableStateOf("Medicina Interna") }
     var medicamento by remember { mutableStateOf("Solución Fisiológica 0.9% (500 mL)") }
     var editandoFicha by remember { mutableStateOf(false) }
 
-    // Estados recibidos desde el DFRobot Mega 2560 + HC-05
     var enAlarma by remember { mutableStateOf(false) }
+    var alertaYaNotificada by remember { mutableStateOf(false) }
     var textoEstado by remember { mutableStateOf("ESPERANDO CONEXIÓN BLUETOOTH") }
     var contadorGotas by remember { mutableIntStateOf(0) }
-    var ultimaLecturaA0 by remember { mutableStateOf("--") }
+    var bitsLdrActual by remember { mutableStateOf<Int?>(null) }
 
-    // Lanzador de permisos en tiempo de ejecución
+    val voltajeLdrTexto = bitsLdrActual?.let { bits ->
+        val voltios = bits * (5.0 / 1023.0)
+        String.format(Locale.US, "%.2f V (ref. 5.0V)", voltios)
+    } ?: "--.-- V (ref. 5.0V)"
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { perms ->
-        val concedido = perms.values.all { it }
-        if (concedido) {
+        val btOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (perms[Manifest.permission.BLUETOOTH_CONNECT] == true ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) &&
+                (perms[Manifest.permission.BLUETOOTH_SCAN] == true ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED)
+        } else {
+            perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        }
+
+        if (btOk) {
             dispositivosEmparejados = bluetoothAdapter?.bondedDevices?.toList() ?: emptyList()
             mostrarDialogoBT = true
         } else {
@@ -123,11 +203,21 @@ fun MonitorGoteoScreen() {
             Toast.makeText(context, "Este dispositivo no soporta Bluetooth", Toast.LENGTH_SHORT).show()
             return
         }
-        val permisosNecesarios = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+        val permisosNecesarios = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+                add(Manifest.permission.BLUETOOTH_SCAN)
+            } else {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }.toTypedArray()
+
         val todosConcedidos = permisosNecesarios.all {
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
         }
@@ -146,6 +236,7 @@ fun MonitorGoteoScreen() {
         socketActivo = null
         conectado = false
         enAlarma = false
+        alertaYaNotificada = false
         nombreDispositivo = "Sin vincular"
         textoEstado = "DESCONECTADO"
     }
@@ -165,32 +256,46 @@ fun MonitorGoteoScreen() {
                     socketActivo = socket
                     conectado = true
                     enAlarma = false
+                    alertaYaNotificada = false
                     nombreDispositivo = device.name ?: device.address
                     textoEstado = "FLUJO NORMAL / MONITOREANDO"
                 }
 
-                // Bucle continuo de lectura línea por línea desde Serial1 del Mega 2560
                 val reader = BufferedReader(InputStreamReader(socket.inputStream))
                 while (isActive && socket.isConnected) {
                     val linea = reader.readLine()?.trim() ?: break
                     if (linea.isNotEmpty()) {
                         withContext(Dispatchers.Main) {
+                            val bitsDetectados = extraerBitsLdr(linea)
+                            if (bitsDetectados != null) {
+                                bitsLdrActual = bitsDetectados
+                            }
+
+                            val mayus = linea.uppercase(Locale.getDefault())
+                            val esSinFlujo = mayus.contains("ALARMA") ||
+                                mayus.contains("SIN FLUJO") ||
+                                mayus.contains("NO FLUJO") ||
+                                mayus.contains("NO HAY FLUJO") ||
+                                mayus.contains("DETENIDO")
+
                             when {
-                                linea.contains("ALARMA") -> {
+                                esSinFlujo -> {
                                     enAlarma = true
                                     textoEstado = "ALARMA: SIN FLUJO / FIN DE SUERO"
+                                    if (!alertaYaNotificada) {
+                                        alertaYaNotificada = true
+                                        dispararNotificacionYSonido(context, linea, cama, paciente)
+                                    }
                                 }
-                                linea.contains("NORMAL") -> {
+                                mayus.contains("NORMAL") -> {
                                     enAlarma = false
+                                    alertaYaNotificada = false
                                     textoEstado = "FLUJO NORMAL / MONITOREANDO"
                                 }
-                                linea.startsWith("GOTA") -> {
+                                mayus.startsWith("GOTA") -> {
                                     contadorGotas += 1
-                                    val partes = linea.split("A0:")
-                                    if (partes.size > 1) {
-                                        ultimaLecturaA0 = partes[1].trim()
-                                    }
                                     if (!enAlarma) {
+                                        alertaYaNotificada = false
                                         textoEstado = "GOTEO ACTIVO DETECTADO"
                                     }
                                 }
@@ -198,7 +303,7 @@ fun MonitorGoteoScreen() {
                         }
                     }
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 withContext(Dispatchers.Main) {
                     desconectar()
                     Toast.makeText(context, "Error de enlace BT: verifica el HC-05", Toast.LENGTH_LONG).show()
@@ -207,12 +312,11 @@ fun MonitorGoteoScreen() {
         }
     }
 
-    // Animación suave de color para la tarjeta de estado principal
     val colorTarjetaEstado by animateColorAsState(
         targetValue = when {
-            !conectado -> Color(0xFF475569)      // Gris pizarra (desconectado)
-            enAlarma -> Color(0xFFDC2626)        // Rojo crítico (alarma activa)
-            else -> Color(0xFF059669)            // Verde clínico (normal)
+            !conectado -> Color(0xFF475569)
+            enAlarma -> Color(0xFFDC2626)
+            else -> Color(0xFF059669)
         },
         label = "colorEstado"
     )
@@ -258,7 +362,6 @@ fun MonitorGoteoScreen() {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. TARJETA PRINCIPAL DE ESTADO Y ALARMA
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -289,7 +392,7 @@ fun MonitorGoteoScreen() {
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = if (enAlarma) "ALERTA CLÍNICA" else "ESTADO DEL SISTEMA",
+                        text = if (enAlarma) "ALERTA CLÍNICA — SIN FLUJO" else "ESTADO DEL SISTEMA",
                         color = Color.White.copy(alpha = 0.85f),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -305,7 +408,6 @@ fun MonitorGoteoScreen() {
                 }
             }
 
-            // 2. MÉTRICAS EN TIEMPO REAL (GOTAS Y SENSOR A0)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -358,17 +460,22 @@ fun MonitorGoteoScreen() {
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = ultimaLecturaA0,
-                            fontSize = 28.sp,
+                            text = bitsLdrActual?.let { "$it bits" } ?: "--",
+                            fontSize = 26.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = Color(0xFF0F172A)
                         )
-                        Text("Rango ADC: 0 - 1023", fontSize = 11.sp, color = Color.Gray)
+                        Text(
+                            text = voltajeLdrTexto,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF0F4C81)
+                        )
+                        Text("ADC 10 bits: 0 - 1023", fontSize = 11.sp, color = Color.Gray)
                     }
                 }
             }
 
-            // 3. FICHA CLÍNICA DEL PACIENTE
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
@@ -445,7 +552,6 @@ fun MonitorGoteoScreen() {
                 }
             }
 
-            // 4. BOTÓN DE CONEXIÓN / DESCONEXIÓN BLUETOOTH
             Button(
                 onClick = { if (conectado) desconectar() else abrirSelectorBluetooth() },
                 modifier = Modifier
@@ -470,7 +576,6 @@ fun MonitorGoteoScreen() {
         }
     }
 
-    // DIÁLOGO PARA ELEGIR EL DISPOSITIVO HC-05 EMPAREJADO
     if (mostrarDialogoBT) {
         AlertDialog(
             onDismissRequest = { mostrarDialogoBT = false },
